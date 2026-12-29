@@ -6,7 +6,7 @@ android {
         applicationId 'dev.orethium.portfolio'
         minSdk 28
         targetSdk 36
-        versionCode 19
+        versionCode 20
         versionName '0.11.0'
     }
 
