@@ -28,6 +28,7 @@ import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyProperties;
 import android.os.PersistableBundle;
 import android.util.Base64;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.view.WindowManager;
@@ -60,9 +61,27 @@ public final class MainActivity extends Activity {
     private HardwareCheck check;
     private static final String ALIAS = "oth-hybrid-device-protection-v1";
 
+    private static void protectWindow(android.view.Window window) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        View root = window.getDecorView();
+        root.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        if (Build.VERSION.SDK_INT >= 29) {
+            root.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+        }
+    }
+
+    // Filter the whole activity, including the isolated hardware test and the
+    // signer's password field. An overlay may cover only the payment details.
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if ((event.getFlags() & MotionEvent.FLAG_WINDOW_IS_OBSCURED) != 0 ||
+            (Build.VERSION.SDK_INT >= 29 &&
+             (event.getFlags() & MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0)) return false;
+        return super.dispatchTouchEvent(event);
+    }
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        protectWindow(getWindow());
         if ("dev.orethium.localwallet.QUALIFY_HARDWARE".equals(getIntent().getAction())) {
             String challenge = getIntent().getStringExtra("challenge");
             if (challenge == null || !challenge.matches("[A-F0-9]{12}")) {
@@ -371,6 +390,10 @@ public final class MainActivity extends Activity {
             password.setSingleLine(true);
             password.setSaveEnabled(false);
             password.setFilterTouchesWhenObscured(true);
+            if (Build.VERSION.SDK_INT >= 29) {
+                password.setOnTouchListener((v,event) ->
+                    (event.getFlags() & MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0);
+            }
             password.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
             password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
             password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -385,7 +408,7 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("Sign request", null)
                 .setOnCancelListener(d -> finish(id,"")).create();
             dialog.setOnDismissListener(d -> password.getText().clear());
-            dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            protectWindow(dialog.getWindow());
             confirmation = dialog;
             dialog.show();
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);

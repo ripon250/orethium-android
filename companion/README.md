@@ -2,9 +2,9 @@
 
 This optional native viewer tracks one **public** Orethium devnet address over a USB connection to a trusted computer. It is separate from the offline wallet. It cannot create a wallet, hold keys, approve a transaction or sign a message. Never paste a private key, recovery phrase, password or backup into this app.
 
-## Verify build 22
+## Verify build 23
 
-Place the downloaded APK and signed `Orethium-0.11.0-Builds.json` in the same directory. From a trusted checkout with an independently confirmed public key pin run `node tools/verify-downloads.mjs ../downloads Orethium-Portfolio-0.11.0-android-debug.apk`, replacing the directory as needed. Check Android build code 22 and the signing identity before updating. The read-only companion needs network access to the forwarded local reader. It never needs a wallet unlock.
+Place the downloaded APK and signed `Orethium-0.11.0-Builds.json` in the same directory. From a trusted checkout with an independently confirmed public key pin run `node tools/verify-downloads.mjs ../downloads Orethium-Portfolio-0.11.0-android-debug.apk`, replacing the directory as needed. Check Android build code 23 and the signing identity before updating. The read-only companion needs network access to the forwarded local reader. It never needs a wallet unlock.
 
 The address field checks exactly 61 ASCII characters after trimming. It preserves the mixed-case address and rejects oversized input before copying the text. This local format check does not establish account ownership.
 
@@ -58,9 +58,16 @@ Compare the displayed amounts with the public reader response, dividing raw amou
 The development APKs remain signed with the local debug certificate. For an independently reviewed **unsigned** release APK, use `companion/release-apk.ps1` in PowerShell 7 on an isolated Windows signing computer. This script also supports the offline Android wallet and phone miner. It does not sign blockchain transactions.
 
 1. Obtain the approved unsigned APK digest and expected publisher certificate SHA-256 digest independently. Keep the signing keystore outside the repository and downloads. Use trusted JDK 17 and Android SDK build tools with 16 KB alignment support. Run only the trusted signing tools in this session.
+   Before loading any credentials, check the approved input on its own. Use your application's name in the example.
+
+   ~~~powershell
+   ./companion/release-apk.ps1 -Preflight -Name localwallet -UnsignedApk $path -InputSha256 $digest -BuildTools $buildTools -Jdk $jdkRoot
+   ~~~
+
+   This preflight rejects signed inputs, unexpected permissions and components, backup-enabled builds, misaligned files and ambiguous ZIP entries. It accepts ordinary single APKs without ZIP comments. A successful check reports Signed as false and produces no distribution APK.
 2. Use your secret manager to set process variables `OTH_PUBLISH_STORE_PASS` and `OTH_PUBLISH_KEY_PASS`. Never put passwords or private keys in scripts, shell arguments or build logs. Clear the environment and close the signing session after use.
 3. Pass `-Name` with one of `portfolio`, `localwallet` or `phoneminer`, `-UnsignedApk`, `-InputSha256`, `-PublisherSha256`, `-BuildTools` (SDK build-tools version directory), `-Jdk` (JDK root), `-KeyStore`, `-Alias` and a new `-OutputApk` path. Digests are 64 hexadecimal characters without separators.
-4. Check the resulting APK and signing certificate digests independently before distribution. The tool checks the expected application ID, Build 22, SDK levels, permission, alignment and verified v3 signer. It rejects the local development certificate and refuses to overwrite an existing APK. A publisher-signed APK cannot replace a debug installation under the same package ID. Use a fresh test profile and preserve existing encrypted wallet backups.
+4. Check the resulting APK and signing certificate digests independently before distribution. The tool checks the expected application ID, Build 23, SDK levels, permission, alignment and verified v3 signer. It rejects the local development certificate and refuses to overwrite an existing APK. A publisher-signed APK cannot replace a debug installation under the same package ID. Use a fresh test profile and preserve existing encrypted wallet backups.
 
 
 ## Check an installed Android build
@@ -73,7 +80,7 @@ From the trusted source root, set the variables for your local paths and pins. R
 ./companion/qualify-android.ps1 -Name localwallet -Mode Physical -Serial $serial -Apk $apkPath -InputSha256 $catalogDigest -CertificateSha256 $trustedSigner -Jdk $jdkRoot -BuildTools $buildTools -Adb $adbPath -AllowDevelopmentCertificate
 ~~~
 
-The script checks the APK version, SDK levels, allowed permission, alignment, v3 signature and the installed APK bytes. It does not install, replace or uninstall any application. Physical qualification requires Android 11 or newer, ARM64, a locked bootloader and a production system reporting green verified boot. This stricter test profile leaves installation requirements unchanged.
+The script checks the APK version, SDK levels, allowed permission, alignment, v3 signature and the installed APK bytes. It does not install, replace or uninstall any application. Physical qualification requires Android 11 or newer, ARM64, a locked bootloader and a production system reporting green verified boot, file encryption and enforcing SELinux. The Build 23 test profile also requires an Android security patch dated within the last 120 days according to the computer's UTC clock. Unsupported or missing device properties stop this check. Installation requirements are unchanged.
 
 For the offline wallet, a separate native check screen requests your consent. Run it only if you personally started this check. Approve encryption and decryption of disposable random bytes with two strong biometric prompts. The check uses a temporary Android Keystore AES key under its own alias and applies the same hardware authorization policy as optional wallet protection. Only the test key is removed. The screen does not initialize the wallet vault or access a backup. Enter the completion code shown after success within three minutes. A missing enrollment, cancellation, backgrounding during the exercise or unverified cleanup cannot yield a successful result. Existing wallet use does not require this exercise.
 

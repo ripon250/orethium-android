@@ -27,7 +27,7 @@ if((Get-FileHash -LiteralPath $apkPath).Hash -ne $InputSha256){throw 'APK digest
 if($LASTEXITCODE -ne 0){throw 'Invalid APK alignment'}
 $metadata=& "$BuildTools/aapt.exe" dump badging $apkPath
 if($LASTEXITCODE -ne 0 -or
-   !($metadata -cmatch ("^package: name='"+[regex]::Escape($package)+"' versionCode='22' versionName='0\.11\.0' ")) -or
+   !($metadata -cmatch ("^package: name='"+[regex]::Escape($package)+"' versionCode='23' versionName='0\.11\.0' ")) -or
    !($metadata -ceq "sdkVersion:'28'") -or !($metadata -ceq "targetSdkVersion:'36'") -or
    ($metadata -match '^application-(debuggable|testOnly)')){throw 'Unexpected APK identity, SDK or flags'}
 $permission=if($Name -eq 'localwallet'){'USE_BIOMETRIC'}else{'INTERNET'}
@@ -59,13 +59,22 @@ if((Invoke-Device @('get-state')) -cne 'device'){throw 'Device is not authorized
 $api=Read-Property 'ro.build.version.sdk'
 $abi=Read-Property 'ro.product.cpu.abi'
 $qemu=Read-Property 'ro.kernel.qemu'
+$patchDate=$null
 if($api -cnotmatch '^[0-9]{2,3}$' -or [int]$api -lt 28){throw 'Unsupported Android SDK'}
 if($Mode -eq 'Physical'){
     if($qemu -notin '','0' -or $abi -cne 'arm64-v8a' -or [int]$api -lt 30 -or
        (Read-Property 'ro.build.type') -cne 'user' -or (Read-Property 'ro.debuggable') -cne '0' -or
-       (Read-Property 'ro.boot.verifiedbootstate') -cne 'green' -or (Read-Property 'ro.boot.flash.locked') -cne '1'){
-        throw 'Require a locked ARM64 production device with verified boot'
+       (Read-Property 'ro.boot.verifiedbootstate') -cne 'green' -or (Read-Property 'ro.boot.flash.locked') -cne '1' -or
+       (Read-Property 'ro.boot.vbmeta.device_state') -cne 'locked' -or (Read-Property 'ro.secure') -cne '1' -or
+       (Read-Property 'ro.crypto.state') -cne 'encrypted' -or (Read-Property 'ro.crypto.type') -cne 'file' -or
+       (Invoke-Device @('shell','getenforce')) -cne 'Enforcing'){
+        throw 'Require a locked ARM64 production device with verified boot, file encryption and enforcing SELinux'
     }
+    $patchDate=Read-Property 'ro.build.version.security_patch'
+    $parsed=[datetime]::MinValue
+    if(![datetime]::TryParseExact($patchDate,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None,[ref]$parsed) -or $parsed -gt [datetime]::UtcNow.Date -or
+            $parsed -lt [datetime]::UtcNow.Date.AddDays(-120)){throw 'Require a security patch from the last 120 days'}
 } elseif($Serial -cnotmatch '^emulator-[0-9]+$' -or $abi -cne 'x86_64' -or $qemu -cne '1'){
     throw 'Require an x86_64 Android emulator'
 }
@@ -92,8 +101,8 @@ if($Mode -eq 'Physical' -and $Name -eq 'localwallet'){
     $hardware='operator-confirmed-round-trip'
 }
 [pscustomobject]@{
-    Build=22; Package=$package; Mode=$Mode; Api=[int]$api; Abi=$abi
+    Build=23; Package=$package; Mode=$Mode; Api=[int]$api; Abi=$abi
     InstalledApkSha256=$InputSha256; CertificateSha256=$CertificateSha256
     DevelopmentCertificate=$development; HardwareCheck=$hardware
-    RemoteAttestation=$false; CheckedUtc=[datetime]::UtcNow.ToString('o')
+    SecurityPatch=$patchDate; RemoteAttestation=$false; CheckedUtc=[datetime]::UtcNow.ToString('o')
 }
