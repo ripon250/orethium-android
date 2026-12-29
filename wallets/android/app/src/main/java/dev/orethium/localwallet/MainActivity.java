@@ -153,7 +153,7 @@ public final class MainActivity extends Activity {
             if (id > 0) runOnUiThread(() -> finish(id, ""));
         }
         @JavascriptInterface public void reviewTransfer(int id, String order) {
-            if (id <= 0 || order == null || order.length() > 4096) return;
+            if (id <= 0 || order == null || order.length() > 8192) return;
             runOnUiThread(() -> {
                 if (!foreground || web == null || !PAGE.equals(web.getUrl()) ||
                     activeRequest != 0 || prompt != null) return;
@@ -198,7 +198,7 @@ public final class MainActivity extends Activity {
                 .setTitle("RUST  /  HYBRID 04")
                 .setView(scroll)
                 .setNegativeButton("Cancel", (d,w) -> finish(id,""))
-                .setPositiveButton("Sign transfer", null)
+                .setPositiveButton("Sign request", null)
                 .setOnCancelListener(d -> finish(id,"")).create();
             dialog.setOnDismissListener(d -> password.getText().clear());
             dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
