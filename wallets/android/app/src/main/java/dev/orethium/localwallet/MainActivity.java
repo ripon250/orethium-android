@@ -68,6 +68,7 @@ public final class MainActivity extends Activity {
         frame.addView(web, new FrameLayout.LayoutParams(-1, -1));
         web.setBackgroundColor(Color.rgb(11, 18, 35));
         web.setSaveEnabled(false);
+        web.setFilterTouchesWhenObscured(true);
         web.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         if (Build.VERSION.SDK_INT >= 35) {
             frame.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -146,6 +147,11 @@ public final class MainActivity extends Activity {
         }
         void reset() {
             authorizedBackup = null;
+            if (prompt != null) {
+                CancellationSignal pending = prompt;
+                prompt = null;
+                pending.cancel();
+            }
             if (activeRequest != 0) finish(activeRequest, "");
         }
         @JavascriptInterface public void lockTransfer() { runOnUiThread(this::reset); }
@@ -188,6 +194,8 @@ public final class MainActivity extends Activity {
             password.setHint("Wallet password");
             password.setSingleLine(true);
             password.setSaveEnabled(false);
+            password.setFilterTouchesWhenObscured(true);
+            password.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
             password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
             password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
             password.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(256)});
@@ -205,8 +213,13 @@ public final class MainActivity extends Activity {
             confirmation = dialog;
             dialog.show();
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+            if (Build.VERSION.SDK_INT >= 29) {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnTouchListener((v, event) ->
+                    (event.getFlags() & android.view.MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0);
+            }
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
-                if (!foreground || id != activeRequest || password.length() == 0) return;
+                if (!foreground || confirmation != dialog || id != activeRequest ||
+                    web == null || !PAGE.equals(web.getUrl()) || password.length() == 0) return;
                 button.setEnabled(false);
                 ByteBuffer encoded = StandardCharsets.UTF_8.encode(CharBuffer.wrap(password.getText()));
                 byte[] pass = new byte[encoded.remaining()];
@@ -218,9 +231,13 @@ public final class MainActivity extends Activity {
                 Runnable job = () -> {
                     try {
                         byte[] result = OthWallet.handoff(pass, approved);
-                        runOnUiThread(() -> finish(id, new String(result, StandardCharsets.UTF_8)));
+                        runOnUiThread(() -> {
+                            // A previous native job may finish after cancellation or a page reload.
+                            // A reused request number must never authorize a different dialog.
+                            if (confirmation == dialog) finish(id, new String(result, StandardCharsets.UTF_8));
+                        });
                     } catch (RuntimeException | LinkageError rejected) {
-                        runOnUiThread(() -> finish(id, ""));
+                        runOnUiThread(() -> { if (confirmation == dialog) finish(id, ""); });
                     } finally { Arrays.fill(pass, (byte)0); }
                 };
                 // Allocate enough stack for both software signature providers.
@@ -247,13 +264,14 @@ public final class MainActivity extends Activity {
         }
 
         private void reply(int request,String sealed) {
-            if (web!=null && foreground) web.evaluateJavascript(
+            if (web!=null && foreground && PAGE.equals(web.getUrl())) web.evaluateJavascript(
                 "window.othVaultResult && window.othVaultResult("+request+","+JSONObject.quote(sealed)+")",null);
         }
         // Only the password-encrypted backup crosses the bridge. The device key
         // must require strong biometric authorization for every AES operation.
         private void authenticate(int request,boolean enroll) {
-            if (!foreground || web==null || prompt!=null || !canProtect() ||
+            if (!foreground || web==null || !PAGE.equals(web.getUrl()) ||
+                prompt!=null || activeRequest!=0 || !canProtect() ||
                 enroll==protectedVault() || enroll!=prefs.contains("sealed")) {
                 reply(request,"");
                 return;
@@ -278,9 +296,18 @@ public final class MainActivity extends Activity {
                 }
                 KeyInfo info=(KeyInfo)SecretKeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore")
                     .getKeySpec(key,KeyInfo.class);
-                if (!info.isInsideSecureHardware() || !info.isUserAuthenticationRequired() ||
+                boolean hardware = Build.VERSION.SDK_INT >= 31
+                    ? info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT ||
+                      info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_STRONGBOX
+                    : info.isInsideSecureHardware();
+                if (!hardware || info.getKeySize() != 256 ||
+                    info.getPurposes() != (KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT) ||
+                    !Arrays.equals(info.getBlockModes(), new String[]{KeyProperties.BLOCK_MODE_GCM}) ||
+                    !Arrays.equals(info.getEncryptionPaddings(), new String[]{KeyProperties.ENCRYPTION_PADDING_NONE}) ||
+                    !info.isUserAuthenticationRequired() || info.getUserAuthenticationValidityDurationSeconds() > 0 ||
+                    info.getUserAuthenticationType() != KeyProperties.AUTH_BIOMETRIC_STRONG ||
                     !info.isUserAuthenticationRequirementEnforcedBySecureHardware())
-                    throw new SecurityException("No hardware authorization");
+                    throw new SecurityException("Invalid device key policy");
                 Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
                 if (enroll) cipher.init(Cipher.ENCRYPT_MODE,key);
                 else cipher.init(Cipher.DECRYPT_MODE,key,
@@ -304,7 +331,8 @@ public final class MainActivity extends Activity {
                             prompt=null;
                             byte[] input=null,output=null;
                             try {
-                                if (result.getCryptoObject()==null || result.getCryptoObject().getCipher()!=cipher ||
+                                if (web==null || !PAGE.equals(web.getUrl()) || activeRequest!=0 ||
+                                    result.getCryptoObject()==null || result.getCryptoObject().getCipher()!=cipher ||
                                     enroll==protectedVault()) throw new SecurityException("Invalid session");
                                 input=enroll?prefs.getString("sealed","").getBytes(StandardCharsets.UTF_8):
                                     Base64.decode(prefs.getString("wrapped",""),Base64.NO_WRAP);
@@ -351,6 +379,7 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public boolean copy(String text) {
             if (text == null || text.getBytes(StandardCharsets.UTF_8).length > 65536) return false;
             runOnUiThread(() -> {
+                if (!foreground || web == null || !PAGE.equals(web.getUrl())) return;
                 ClipboardManager clipboard = getSystemService(ClipboardManager.class);
                 ClipData clip = ClipData.newPlainText("Orethium", text);
                 PersistableBundle extras = new PersistableBundle();
@@ -369,7 +398,6 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         foreground=false;
         if (bridge != null) bridge.reset();
-        if(prompt!=null) { prompt.cancel(); prompt=null; }
         if (web != null) web.evaluateJavascript("window.othLock && window.othLock()", null);
         super.onPause();
     }

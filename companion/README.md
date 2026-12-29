@@ -2,9 +2,9 @@
 
 This optional native viewer tracks one **public** Orethium devnet address over a USB connection to a trusted computer. It is separate from the offline wallet. It cannot create a wallet, hold keys, approve a transaction or sign a message. Never paste a private key, recovery phrase, password or backup into this app.
 
-## Verify build 20
+## Verify build 21
 
-Place the downloaded APK and signed `Orethium-0.11.0-Builds.json` in the same directory. From a trusted checkout with an independently confirmed public key pin run `node tools/verify-downloads.mjs ../downloads Orethium-Portfolio-0.11.0-android-debug.apk`, replacing the directory as needed. Check Android build code 15 and the signing identity before updating. The read-only companion needs network access to the forwarded local reader. It never needs a wallet unlock.
+Place the downloaded APK and signed `Orethium-0.11.0-Builds.json` in the same directory. From a trusted checkout with an independently confirmed public key pin run `node tools/verify-downloads.mjs ../downloads Orethium-Portfolio-0.11.0-android-debug.apk`, replacing the directory as needed. Check Android build code 21 and the signing identity before updating. The read-only companion needs network access to the forwarded local reader. It never needs a wallet unlock.
 
 The address field checks exactly 61 ASCII characters after trimming. It preserves the mixed-case address and rejects oversized input before copying the text. This local format check does not establish account ownership.
 
@@ -52,3 +52,12 @@ Open this `companion` directory in Android Studio with JDK 17, Android SDK 36 an
 ## Check a local installation
 
 Compare the displayed amounts with the public reader response, dividing raw amounts by 1,000,000. Change one digit of the trusted hash after tapping **Forget** and verify that the app shows a mismatch without displaying balances. Reconnect with the correct hash. Remove the USB reverse rule, refresh and verify the offline message. Restore the rule and wait for the next automatic refresh.
+
+## Optional Android publisher workflow
+
+The development APKs remain signed with the local debug certificate. For an independently reviewed **unsigned** release APK, use `companion/release-apk.ps1` in PowerShell 7 on an isolated Windows signing computer. This script also supports the offline Android wallet and phone miner. It does not sign blockchain transactions.
+
+1. Obtain the approved unsigned APK digest and expected publisher certificate SHA-256 digest independently. Keep the signing keystore outside the repository and downloads. Use trusted JDK 17 and Android SDK build tools with 16 KB alignment support. Run only the trusted signing tools in this session.
+2. Use your secret manager to set process variables `OTH_PUBLISH_STORE_PASS` and `OTH_PUBLISH_KEY_PASS`. Never put passwords or private keys in scripts, shell arguments or build logs. Clear the environment and close the signing session after use.
+3. Pass `-Name` with one of `portfolio`, `localwallet` or `phoneminer`, `-UnsignedApk`, `-InputSha256`, `-PublisherSha256`, `-BuildTools` (SDK build-tools version directory), `-Jdk` (JDK root), `-KeyStore`, `-Alias` and a new `-OutputApk` path. Digests are 64 hexadecimal characters without separators.
+4. Check the resulting APK and signing certificate digests independently before distribution. The tool checks the expected application ID, Build 21, SDK levels, permission, alignment and verified v3 signer. It rejects the local development certificate and refuses to overwrite an existing APK. A publisher-signed APK cannot replace a debug installation under the same package ID. Use a fresh test profile and preserve existing encrypted wallet backups.
