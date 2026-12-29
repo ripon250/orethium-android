@@ -7,6 +7,7 @@ import android.text.InputType;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Button;
 import android.widget.ScrollView;
 import android.webkit.WebMessage;
 import dev.orethium.wallet.OthWallet;
@@ -56,11 +57,21 @@ public final class MainActivity extends Activity {
     private CancellationSignal prompt;
     private boolean foreground;
     private Vault bridge;
+    private HardwareCheck check;
     private static final String ALIAS = "oth-hybrid-device-protection-v1";
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        if ("dev.orethium.localwallet.QUALIFY_HARDWARE".equals(getIntent().getAction())) {
+            String challenge = getIntent().getStringExtra("challenge");
+            if (challenge == null || !challenge.matches("[A-F0-9]{12}")) {
+                finish();
+                return;
+            }
+            check = new HardwareCheck(challenge);
+            return;
+        }
         WebView.setWebContentsDebuggingEnabled(false);
         web = new WebView(this);
         FrameLayout frame = new FrameLayout(this);
@@ -124,6 +135,171 @@ public final class MainActivity extends Activity {
         }
         return new WebResourceResponse("text/plain", "UTF-8", 403, "Blocked",
             Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
+    }
+
+    private boolean strongBiometricAvailable() {
+        if (Build.VERSION.SDK_INT < 30) return false;
+        BiometricManager manager = getSystemService(BiometricManager.class);
+        return manager != null && manager.canAuthenticate(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS;
+    }
+
+    private static SecretKey newDeviceKey(String alias) throws java.security.GeneralSecurityException {
+        if (Build.VERSION.SDK_INT < 30) throw new SecurityException("Unsupported device");
+        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder(alias,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+            .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setUserAuthenticationRequired(true)
+            .setUserAuthenticationParameters(0,KeyProperties.AUTH_BIOMETRIC_STRONG)
+            .setInvalidatedByBiometricEnrollment(true).build());
+        return generator.generateKey();
+    }
+
+    private static void requireDevicePolicy(SecretKey key) throws java.security.GeneralSecurityException {
+        if (Build.VERSION.SDK_INT < 30 || key == null) throw new SecurityException("Missing device key");
+        KeyInfo info = (KeyInfo)SecretKeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore")
+            .getKeySpec(key,KeyInfo.class);
+        boolean hardware = Build.VERSION.SDK_INT >= 31
+            ? info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT ||
+              info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_STRONGBOX
+            : info.isInsideSecureHardware();
+        if (!hardware || info.getKeySize() != 256 ||
+            info.getPurposes() != (KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT) ||
+            !Arrays.equals(info.getBlockModes(), new String[]{KeyProperties.BLOCK_MODE_GCM}) ||
+            !Arrays.equals(info.getEncryptionPaddings(), new String[]{KeyProperties.ENCRYPTION_PADDING_NONE}) ||
+            !info.isUserAuthenticationRequired() || info.getUserAuthenticationValidityDurationSeconds() > 0 ||
+            info.getUserAuthenticationType() != KeyProperties.AUTH_BIOMETRIC_STRONG ||
+            !info.isUserAuthenticationRequirementEnforcedBySecureHardware())
+            throw new SecurityException("Invalid device key policy");
+    }
+
+    // A separate, opt-in exercise. No WebView, vault, wallet keys, public addresses
+    // or signing bridge are opened. The completion code is a local operator check.
+    private final class HardwareCheck {
+        private static final String TEST_ALIAS = "oth-disposable-device-check-v1";
+        private final String challenge;
+        private final Button run = new Button(MainActivity.this);
+        private final TextView status = new TextView(MainActivity.this);
+        private byte[] sample, ciphertext, iv;
+        private KeyStore keystore;
+        private CancellationSignal pending;
+
+        HardwareCheck(String challenge) {
+            this.challenge = challenge;
+            LinearLayout content = new LinearLayout(MainActivity.this);
+            content.setOrientation(LinearLayout.VERTICAL);
+            int pad = Math.round(24 * getResources().getDisplayMetrics().density);
+            content.setPadding(pad, 3 * pad, pad, 3 * pad);
+            status.setTextSize(16);
+            status.setTextColor(Color.rgb(206,245,244));
+            status.setTypeface(Typeface.MONOSPACE);
+            content.addView(status);
+            run.setFilterTouchesWhenObscured(true);
+            if (Build.VERSION.SDK_INT >= 29) {
+                run.setOnTouchListener((v, event) ->
+                    (event.getFlags() & android.view.MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0);
+            }
+            run.setText("Run local check");
+            run.setOnClickListener(v -> request(ciphertext == null));
+            content.addView(run);
+            Button exit = new Button(MainActivity.this);
+            exit.setText("Close");
+            exit.setOnClickListener(v -> finish());
+            content.addView(exit);
+            ScrollView scroll = new ScrollView(MainActivity.this);
+            scroll.setBackgroundColor(Color.rgb(11,18,35));
+            scroll.addView(content);
+            setContentView(scroll);
+            if (strongBiometricAvailable()) {
+                status.setText("ORETHIUM  /  DEVICE CHECK\n\nOnly continue if you started this test. "
+                    + "Approve two biometric prompts to encrypt and decrypt random test data with a temporary key. "
+                    + "This test never opens your wallet or sends funds.\n");
+            } else {
+                run.setEnabled(false);
+                status.setText("DEVICE CHECK UNAVAILABLE\n\nRequires Android 11 or newer with a strong biometric enrolled.\n");
+            }
+        }
+
+        private void request(boolean encrypt) {
+            if (!foreground || pending != null || !run.isEnabled() || Build.VERSION.SDK_INT < 30) return;
+            run.setEnabled(false);
+            try {
+                SecretKey key;
+                if (encrypt) {
+                    keystore = KeyStore.getInstance("AndroidKeyStore");
+                    keystore.load(null);
+                    key = newDeviceKey(TEST_ALIAS);
+                    sample = new byte[32];
+                    new java.security.SecureRandom().nextBytes(sample);
+                } else {
+                    key = (SecretKey)keystore.getKey(TEST_ALIAS,null);
+                }
+                requireDevicePolicy(key);
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                if (encrypt) cipher.init(Cipher.ENCRYPT_MODE,key);
+                else cipher.init(Cipher.DECRYPT_MODE,key,new GCMParameterSpec(128,iv));
+                CancellationSignal token = new CancellationSignal();
+                pending = token;
+                BiometricPrompt dialog = new BiometricPrompt.Builder(MainActivity.this)
+                    .setTitle(encrypt ? "Encrypt test data" : "Decrypt test data")
+                    .setSubtitle("Orethium device check only")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    .setConfirmationRequired(true)
+                    .setNegativeButton("Cancel",getMainExecutor(),(d,w) -> { if (token == pending) cancel(); })
+                    .build();
+                dialog.authenticate(new BiometricPrompt.CryptoObject(cipher),token,getMainExecutor(),
+                    new BiometricPrompt.AuthenticationCallback() {
+                        @Override public void onAuthenticationError(int code,CharSequence reason) {
+                            if (token == pending) cancel();
+                        }
+                        @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                            if (token != pending || !foreground) return;
+                            pending = null;
+                            try {
+                                if (result.getCryptoObject() == null || result.getCryptoObject().getCipher() != cipher)
+                                    throw new SecurityException("Session mismatch");
+                                cipher.updateAAD(challenge.getBytes(StandardCharsets.US_ASCII));
+                                if (encrypt) {
+                                    ciphertext = cipher.doFinal(sample);
+                                    iv = cipher.getIV();
+                                    status.setText("ENCRYPTION COMPLETE\n\nApprove decryption to finish the check.\n");
+                                    run.setText("Verify decryption");
+                                    run.setEnabled(true);
+                                } else {
+                                    boolean matches = Arrays.equals(sample,cipher.doFinal(ciphertext));
+                                    boolean removed = clear();
+                                    status.setText(matches && removed ? "DEVICE CHECK PASSED\n\n" + challenge + "\n"
+                                        : "DEVICE CHECK FAILED\n");
+                                }
+                            } catch (Exception rejected) { cancel(); }
+                        }
+                    });
+            } catch (Exception rejected) { cancel(); }
+        }
+
+        private boolean clear() {
+            run.setEnabled(false);
+            CancellationSignal token = pending;
+            pending = null;
+            if (token != null) token.cancel();
+            if (sample != null) Arrays.fill(sample,(byte)0);
+            sample = ciphertext = iv = null;
+            if (keystore == null) return true;
+            try {
+                keystore.deleteEntry(TEST_ALIAS);
+                boolean removed = !keystore.containsAlias(TEST_ALIAS);
+                keystore = null;
+                return removed;
+            } catch (Exception denied) { return false; }
+        }
+
+        void cancel() {
+            if (keystore == null && pending == null && !run.isEnabled()) return;
+            clear();
+            status.setText("DEVICE CHECK STOPPED\n\nClose and start again from your trusted computer.\n");
+        }
     }
 
     private final class Vault {
@@ -254,9 +430,7 @@ public final class MainActivity extends Activity {
             return protectedVault() ? "" : prefs.getString("sealed", "");
         }
         @JavascriptInterface public boolean canProtect() {
-            return Build.VERSION.SDK_INT>=30 &&
-                getSystemService(BiometricManager.class).canAuthenticate(
-                    BiometricManager.Authenticators.BIOMETRIC_STRONG)==BiometricManager.BIOMETRIC_SUCCESS;
+            return strongBiometricAvailable();
         }
         @JavascriptInterface public void biometric(int request, boolean enroll) {
             if (request<=0) return;
@@ -280,34 +454,8 @@ public final class MainActivity extends Activity {
             try {
                 KeyStore store=KeyStore.getInstance("AndroidKeyStore");
                 store.load(null);
-                SecretKey key;
-                if (enroll) {
-                    KeyGenerator gen=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
-                    gen.init(new KeyGenParameterSpec.Builder(ALIAS,
-                            KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                        .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                        .setUserAuthenticationRequired(true)
-                        .setUserAuthenticationParameters(0,KeyProperties.AUTH_BIOMETRIC_STRONG)
-                        .setInvalidatedByBiometricEnrollment(true).build());
-                    key=gen.generateKey();
-                } else {
-                    key=(SecretKey)store.getKey(ALIAS,null);
-                }
-                KeyInfo info=(KeyInfo)SecretKeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore")
-                    .getKeySpec(key,KeyInfo.class);
-                boolean hardware = Build.VERSION.SDK_INT >= 31
-                    ? info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT ||
-                      info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_STRONGBOX
-                    : info.isInsideSecureHardware();
-                if (!hardware || info.getKeySize() != 256 ||
-                    info.getPurposes() != (KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT) ||
-                    !Arrays.equals(info.getBlockModes(), new String[]{KeyProperties.BLOCK_MODE_GCM}) ||
-                    !Arrays.equals(info.getEncryptionPaddings(), new String[]{KeyProperties.ENCRYPTION_PADDING_NONE}) ||
-                    !info.isUserAuthenticationRequired() || info.getUserAuthenticationValidityDurationSeconds() > 0 ||
-                    info.getUserAuthenticationType() != KeyProperties.AUTH_BIOMETRIC_STRONG ||
-                    !info.isUserAuthenticationRequirementEnforcedBySecureHardware())
-                    throw new SecurityException("Invalid device key policy");
+                SecretKey key = enroll ? newDeviceKey(ALIAS) : (SecretKey)store.getKey(ALIAS,null);
+                requireDevicePolicy(key);
                 Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
                 if (enroll) cipher.init(Cipher.ENCRYPT_MODE,key);
                 else cipher.init(Cipher.DECRYPT_MODE,key,
@@ -398,6 +546,7 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         foreground=false;
         if (bridge != null) bridge.reset();
+        if (check != null) check.cancel();
         if (web != null) web.evaluateJavascript("window.othLock && window.othLock()", null);
         super.onPause();
     }

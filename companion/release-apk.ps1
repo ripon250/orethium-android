@@ -43,7 +43,7 @@ function Confirm-Apk([string]$Path){
     if($LASTEXITCODE -ne 0){throw 'Require a 16 KB aligned APK'}
     $details=& $aapt dump badging $Path
     if($LASTEXITCODE -ne 0 -or
-        !($details -cmatch "^package: name='dev.orethium\.$Name' versionCode='21' versionName='0\.11\.0' ") -or
+        !($details -cmatch "^package: name='dev.orethium\.$Name' versionCode='22' versionName='0\.11\.0' ") -or
         !($details -ceq "sdkVersion:'28'") -or !($details -ceq "targetSdkVersion:'36'") -or
         ($details -match '^application-(debuggable|testOnly)')){
         throw 'Unexpected package, version, SDK or debug settings'
@@ -87,7 +87,7 @@ try {
     }
     $hash=(Get-FileHash -LiteralPath $signed).Hash
     [IO.File]::Move($signed,$dest)
-    [pscustomobject]@{Package="dev.orethium.$Name";Build=21;Sha256=$hash;CertificateSha256=$PublisherSha256}
+    [pscustomobject]@{Package="dev.orethium.$Name";Build=22;Sha256=$hash;CertificateSha256=$PublisherSha256}
 } finally {
     foreach($path in $copy,$certificate,$signed){
         if(Test-Path -LiteralPath $path){Remove-Item -LiteralPath $path -Force}
