@@ -1,0 +1,384 @@
+package dev.orethium.localwallet;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.graphics.Typeface;
+import android.text.InputType;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.ScrollView;
+import android.webkit.WebMessage;
+import dev.orethium.wallet.OthWallet;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyInfo;
+import android.security.keystore.KeyProperties;
+import android.os.PersistableBundle;
+import android.util.Base64;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.util.Arrays;
+import java.util.Collections;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.GCMParameterSpec;
+import org.json.JSONObject;
+
+public final class MainActivity extends Activity {
+    private static final String ORIGIN = "https://appassets.androidplatform.net/";
+    private static final String PAGE = ORIGIN + "index.html";
+    private WebView web;
+    private CancellationSignal prompt;
+    private boolean foreground;
+    private Vault bridge;
+    private static final String ALIAS = "oth-hybrid-device-protection-v1";
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        WebView.setWebContentsDebuggingEnabled(false);
+        web = new WebView(this);
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(Color.rgb(11, 18, 35));
+        frame.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        web.setBackgroundColor(Color.rgb(11, 18, 35));
+        web.setSaveEnabled(false);
+        web.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        if (Build.VERSION.SDK_INT >= 35) {
+            frame.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets edges = insets.getInsets(
+                    android.view.WindowInsets.Type.systemBars() |
+                    android.view.WindowInsets.Type.displayCutout() |
+                    android.view.WindowInsets.Type.ime());
+                v.setPadding(edges.left, edges.top, edges.right, edges.bottom);
+                return android.view.WindowInsets.CONSUMED;
+            });
+        }
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(false);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setBlockNetworkLoads(true);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        s.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                return true;
+            }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
+                return assetsOnly(req.getUrl());
+            }
+        });
+        bridge = new Vault();
+        web.addJavascriptInterface(bridge, "OthNative");
+        setContentView(frame);
+        web.loadUrl(PAGE);
+    }
+
+    private WebResourceResponse assetsOnly(Uri url) {
+        String raw = url.toString();
+        if (raw.startsWith(ORIGIN)) {
+            String name = raw.substring(ORIGIN.length());
+            String type = null;
+            switch (name) {
+                case "index.html": type = "text/html"; break;
+                case "wallet.css": type = "text/css"; break;
+                case "wallet.js": type = "application/javascript"; break;
+                case "oth.png": type = "image/png"; break;
+                case "mark.svg": type = "image/svg+xml"; break;
+                case "plex-400.woff2": case "plex-700.woff2": type = "font/woff2"; break;
+            }
+            if (type != null) {
+                try {
+                    return new WebResourceResponse(type, (name.endsWith(".woff2") || name.endsWith(".png")) ? null : "UTF-8",
+                        200, "OK", Collections.singletonMap("Cache-Control", "no-store"), getAssets().open(name));
+                } catch (IOException ignored) {}
+            }
+        }
+        return new WebResourceResponse("text/plain", "UTF-8", 403, "Blocked",
+            Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
+    }
+
+    private final class Vault {
+        private final SharedPreferences prefs = getSharedPreferences("local-vault", MODE_PRIVATE);
+        // This is a password-encrypted backup. Retain the unwrapped outer
+        // biometric layer only while this foreground session remains unlocked.
+        private String authorizedBackup;
+        private int activeRequest;
+        private AlertDialog confirmation;
+
+        private void finish(int id, String signed) {
+            if (activeRequest != id) return;
+            activeRequest = 0;
+            if (confirmation != null) {
+                confirmation.dismiss();
+                confirmation = null;
+            }
+            if (foreground && web != null && PAGE.equals(web.getUrl())) {
+                web.postWebMessage(new WebMessage("OTH:" + id + ":" + signed), Uri.parse(ORIGIN));
+            }
+        }
+        void reset() {
+            authorizedBackup = null;
+            if (activeRequest != 0) finish(activeRequest, "");
+        }
+        @JavascriptInterface public void lockTransfer() { runOnUiThread(this::reset); }
+        @JavascriptInterface public void cancelTransfer(int id) {
+            if (id > 0) runOnUiThread(() -> finish(id, ""));
+        }
+        @JavascriptInterface public void reviewTransfer(int id, String order) {
+            if (id <= 0 || order == null || order.length() > 4096) return;
+            runOnUiThread(() -> {
+                if (!foreground || web == null || !PAGE.equals(web.getUrl()) ||
+                    activeRequest != 0 || prompt != null) return;
+                activeRequest = id;
+                String backup = protectedVault() ? authorizedBackup : load();
+                if (backup == null || backup.isEmpty()) { finish(id, ""); return; }
+                byte[] data = ("[" + backup + "," + order + "]").getBytes(StandardCharsets.UTF_8);
+                try {
+                    byte[] review = OthWallet.handoff(new byte[0], data);
+                    confirm(id, data, review);
+                } catch (RuntimeException | LinkageError rejected) {
+                    finish(id, "");
+                }
+            });
+        }
+
+        private void confirm(int id, byte[] data, byte[] review) {
+            byte[] approved = Arrays.copyOf(review, 64 + data.length);
+            System.arraycopy(data, 0, approved, 64, data.length);
+            LinearLayout entries = new LinearLayout(MainActivity.this);
+            entries.setOrientation(LinearLayout.VERTICAL);
+            int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+            entries.setPadding(pad, pad, pad, pad);
+            TextView details = new TextView(MainActivity.this);
+            details.setText(new String(review, 64, review.length - 64, StandardCharsets.UTF_8));
+            details.setTypeface(Typeface.MONOSPACE);
+            details.setTextDirection(View.TEXT_DIRECTION_LTR);
+            details.setTextSize(14);
+            details.setTextColor(Color.WHITE);
+            entries.addView(details);
+            EditText password = new EditText(MainActivity.this);
+            password.setHint("Wallet password");
+            password.setSingleLine(true);
+            password.setSaveEnabled(false);
+            password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+            password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            password.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(256)});
+            entries.addView(password);
+            ScrollView scroll = new ScrollView(MainActivity.this);
+            scroll.addView(entries);
+            AlertDialog dialog = new AlertDialog.Builder(MainActivity.this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("RUST  /  HYBRID 04")
+                .setView(scroll)
+                .setNegativeButton("Cancel", (d,w) -> finish(id,""))
+                .setPositiveButton("Sign transfer", null)
+                .setOnCancelListener(d -> finish(id,"")).create();
+            dialog.setOnDismissListener(d -> password.getText().clear());
+            dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            confirmation = dialog;
+            dialog.show();
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
+                if (!foreground || id != activeRequest || password.length() == 0) return;
+                button.setEnabled(false);
+                ByteBuffer encoded = StandardCharsets.UTF_8.encode(CharBuffer.wrap(password.getText()));
+                byte[] pass = new byte[encoded.remaining()];
+                encoded.get(pass);
+                encoded.clear();
+                while (encoded.hasRemaining()) encoded.put((byte)0);
+                password.getText().clear();
+                password.setEnabled(false);
+                Runnable job = () -> {
+                    try {
+                        byte[] result = OthWallet.handoff(pass, approved);
+                        runOnUiThread(() -> finish(id, new String(result, StandardCharsets.UTF_8)));
+                    } catch (RuntimeException | LinkageError rejected) {
+                        runOnUiThread(() -> finish(id, ""));
+                    } finally { Arrays.fill(pass, (byte)0); }
+                };
+                // Allocate enough stack for both software signature providers.
+                new Thread(null, job, "oth-transfer", 4 * 1024 * 1024).start();
+            });
+        }
+
+        private boolean canonical(String text, int length) {
+            byte[] decoded = Base64.decode(text, Base64.NO_WRAP);
+            return decoded.length == length && Base64.encodeToString(decoded, Base64.NO_WRAP).equals(text);
+        }
+        @JavascriptInterface public boolean protectedVault() { return prefs.contains("wrapped"); }
+        @JavascriptInterface public String load() {
+            return protectedVault() ? "" : prefs.getString("sealed", "");
+        }
+        @JavascriptInterface public boolean canProtect() {
+            return Build.VERSION.SDK_INT>=30 &&
+                getSystemService(BiometricManager.class).canAuthenticate(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG)==BiometricManager.BIOMETRIC_SUCCESS;
+        }
+        @JavascriptInterface public void biometric(int request, boolean enroll) {
+            if (request<=0) return;
+            runOnUiThread(()->authenticate(request,enroll));
+        }
+
+        private void reply(int request,String sealed) {
+            if (web!=null && foreground) web.evaluateJavascript(
+                "window.othVaultResult && window.othVaultResult("+request+","+JSONObject.quote(sealed)+")",null);
+        }
+        // Only the password-encrypted backup crosses the bridge. The device key
+        // must require strong biometric authorization for every AES operation.
+        private void authenticate(int request,boolean enroll) {
+            if (!foreground || web==null || prompt!=null || !canProtect() ||
+                enroll==protectedVault() || enroll!=prefs.contains("sealed")) {
+                reply(request,"");
+                return;
+            }
+            CancellationSignal token=new CancellationSignal();
+            try {
+                KeyStore store=KeyStore.getInstance("AndroidKeyStore");
+                store.load(null);
+                SecretKey key;
+                if (enroll) {
+                    KeyGenerator gen=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
+                    gen.init(new KeyGenParameterSpec.Builder(ALIAS,
+                            KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                        .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setUserAuthenticationRequired(true)
+                        .setUserAuthenticationParameters(0,KeyProperties.AUTH_BIOMETRIC_STRONG)
+                        .setInvalidatedByBiometricEnrollment(true).build());
+                    key=gen.generateKey();
+                } else {
+                    key=(SecretKey)store.getKey(ALIAS,null);
+                }
+                KeyInfo info=(KeyInfo)SecretKeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore")
+                    .getKeySpec(key,KeyInfo.class);
+                if (!info.isInsideSecureHardware() || !info.isUserAuthenticationRequired() ||
+                    !info.isUserAuthenticationRequirementEnforcedBySecureHardware())
+                    throw new SecurityException("No hardware authorization");
+                Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
+                if (enroll) cipher.init(Cipher.ENCRYPT_MODE,key);
+                else cipher.init(Cipher.DECRYPT_MODE,key,
+                    new GCMParameterSpec(128,Base64.decode(prefs.getString("nonce",""),Base64.NO_WRAP)));
+                BiometricPrompt auth=new BiometricPrompt.Builder(MainActivity.this)
+                    .setTitle(enroll?"Protect Orethium vault":"Open Orethium vault")
+                    .setSubtitle("Your separate wallet password will still be required.")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    .setConfirmationRequired(true)
+                    .setNegativeButton("Cancel",getMainExecutor(),(d,w)->{
+                        if (prompt==token) { prompt=null; reply(request,""); }
+                    }).build();
+                prompt=token;
+                auth.authenticate(new BiometricPrompt.CryptoObject(cipher),token,getMainExecutor(),
+                    new BiometricPrompt.AuthenticationCallback() {
+                        @Override public void onAuthenticationError(int code,CharSequence detail) {
+                            if (prompt==token) { prompt=null; reply(request,""); }
+                        }
+                        @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                            if (token!=prompt || !foreground) return;
+                            prompt=null;
+                            byte[] input=null,output=null;
+                            try {
+                                if (result.getCryptoObject()==null || result.getCryptoObject().getCipher()!=cipher ||
+                                    enroll==protectedVault()) throw new SecurityException("Invalid session");
+                                input=enroll?prefs.getString("sealed","").getBytes(StandardCharsets.UTF_8):
+                                    Base64.decode(prefs.getString("wrapped",""),Base64.NO_WRAP);
+                                if (input.length<16 || input.length>528) throw new SecurityException("Invalid vault");
+                                cipher.updateAAD(ALIAS.getBytes(StandardCharsets.UTF_8));
+                                output=cipher.doFinal(input);
+                                if (enroll) {
+                                    // Replace in one commit, preserving the user's encrypted backup format.
+                                    boolean ok=prefs.edit().putString("nonce",Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP))
+                                        .putString("wrapped",Base64.encodeToString(output,Base64.NO_WRAP))
+                                        .remove("sealed").commit();
+                                    reply(request,ok?"protected":"");
+                                } else {
+                                    authorizedBackup = new String(output, StandardCharsets.UTF_8);
+                                    reply(request, authorizedBackup);
+                                }
+                            } catch (Exception denied) { reply(request,""); }
+                            finally {
+                                if(input!=null)Arrays.fill(input,(byte)0);
+                                if(output!=null)Arrays.fill(output,(byte)0);
+                            }
+                        }
+                    });
+            } catch (Exception denied) { prompt=null; reply(request,""); }
+        }
+        @JavascriptInterface public synchronized boolean save(String json) {
+            if (json == null || json.length() > 512 || prefs.contains("sealed") || protectedVault()) return false;
+            try {
+                JSONObject item = new JSONObject(json);
+                int sealedBytes;
+                switch (item.getString("format")) {
+                    case "OTH-LOCAL-2-4": sealedBytes = 120; break;
+                    case "OTH-LOCAL-2-3": sealedBytes = 96; break;
+                    case "OTH-LOCAL-1": sealedBytes = 48; break;
+                    default: return false;
+                }
+                if (item.length() != 5
+                    || !item.getString("address").matches("OTH[A-Za-z2-7]{58}")
+                    || !canonical(item.getString("iv"), 12) || !canonical(item.getString("salt"), 16)
+                    || !canonical(item.getString("data"), sealedBytes)) return false;
+                return prefs.edit().putString("sealed", json).commit();
+            } catch (Exception ignored) { return false; }
+        }
+        @JavascriptInterface public boolean copy(String text) {
+            if (text == null || text.getBytes(StandardCharsets.UTF_8).length > 65536) return false;
+            runOnUiThread(() -> {
+                ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+                ClipData clip = ClipData.newPlainText("Orethium", text);
+                PersistableBundle extras = new PersistableBundle();
+                extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+                clip.getDescription().setExtras(extras);
+                clipboard.setPrimaryClip(clip);
+            });
+            return true;
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        foreground=true;
+    }
+    @Override protected void onPause() {
+        foreground=false;
+        if (bridge != null) bridge.reset();
+        if(prompt!=null) { prompt.cancel(); prompt=null; }
+        if (web != null) web.evaluateJavascript("window.othLock && window.othLock()", null);
+        super.onPause();
+    }
+    @Override protected void onDestroy() {
+        if (web != null) {
+            web.removeJavascriptInterface("OthNative");
+            web.destroy();
+            web = null;
+        }
+        super.onDestroy();
+    }
+}

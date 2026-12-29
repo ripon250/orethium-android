@@ -1,0 +1,16 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'dev.orethium.localwallet'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'dev.orethium.localwallet'
+        minSdk 28
+        targetSdk 36
+        versionCode 18
+        versionName '0.11.0'
+    }
+    sourceSets.main.java.srcDir('../../../rust/mobile')
+    sourceSets.main.java.exclude('tests/**', 'gpu/**', 'target/**')
+    sourceSets.main.jniLibs.srcDirs = ['build/othLibs']
+    sourceSets.main.assets.srcDirs = ['../../extension/ui']
+}
